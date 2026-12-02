@@ -1572,6 +1572,13 @@ export default function CutListPage() {
   // group's tail; everything else appends after. When the active line's SKU changes, we
   // re-capture (the old group releases and resorts). Persisted so a mid-batch reload keeps
   // the frozen position. See applyListLock + the capture effect below cutListItemsVisible.
+  // True once the component has mounted in the browser. The list rows render only after
+  // this (see <s-table-body>) so the server HTML can't mismatch browser-only state.
+  const [hasMounted, setHasMounted] = useState(false);
+  useEffect(() => {
+    setHasMounted(true);
+  }, []);
+
   const [listLock, setListLock] = useState<{
     sku: string;
     order: string[];
@@ -3877,7 +3884,12 @@ export default function CutListPage() {
           </s-table-header-row>
 
           <s-table-body>
-            {filteredItems.length === 0 && !loading ? (
+            {/* Rows render in the browser only (after mount), never in the server HTML.
+                The server can't see browser-only state (the SKU position-lock in
+                localStorage, the station's time zone for order times), so server-rendered
+                rows never matched → React threw away the whole page and rebuilt it
+                (errors #418/#425/#423), freezing the screen on every load. */}
+            {hasMounted && (filteredItems.length === 0 && !loading ? (
               <s-table-row>
                 <s-table-cell>
                   <s-text color="subdued">
@@ -4404,7 +4416,7 @@ const cellStyle = {
                   </s-table-row>
                 );
               })
-            )}
+            ))}
           </s-table-body>
         </s-table>
       </s-section>

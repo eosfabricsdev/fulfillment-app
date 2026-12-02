@@ -342,6 +342,20 @@ Note: `app._index.tsx`, `app.history.tsx`, `app.diagnose.tsx` use `// @ts-nochec
   maxHeight: 300})` on variant image + product featuredImage → `productThumb` (~35 KB) for the
   list `<img>` + `loading="lazy" decoding="async"`; full-size `productImage` still used by the
   click-to-enlarge preview. Display-only; nothing locked touched.
+- **Then: "screen loads fast but you can't do anything for a while."** Console on prod showed
+  React **#418 / #425 / #423** = hydration mismatch → React discards the server HTML and
+  re-renders the ENTIRE page client-side (the long-noted 2026-06-17 "hydration mismatch" open
+  thread — at BFCM volume it became a multi-second freeze). Two mismatch sources in the rows:
+  `formatTimestamp` (`toLocaleString()` = UTC on Vercel vs Eastern on stations) and the SKU
+  position-lock (`listLock` useState initializer reads localStorage on the client, null on the
+  server → different row ORDER). **Fix (pushed):** new `hasMounted` flag
+  (set in a mount effect); `<s-table-body>` renders rows only when `hasMounted`, so rows are never
+  in the server HTML and can't mismatch. Position-lock logic itself untouched (it now applies
+  from the first visible render instead of after a discarded one). Header/cards still SSR.
+  Remaining cost after this = rendering ~334 rows of Polaris components once; if still slow,
+  next idea is progressive/batched row rendering (mind the in-app search, which only sees
+  rendered rows). Polaris console warning "Provide a s-table-header with listSlot 'primary'" is
+  unrelated noise.
 - **Dev-environment gotchas hit today (not app code):**
   - Cloudflare quick tunnel came up but never connected (error 1033 on the trycloudflare URL;
     "server IP address could not be found" in the admin). Restart `shopify app dev`.
