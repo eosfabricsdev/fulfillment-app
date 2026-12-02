@@ -157,6 +157,7 @@ type CutListItem = {
   displayFulfillmentStatus: string | null;
   allLineItems: LineItem[];
   productImage: string | null;
+  productThumb: string | null;
   productImageAlt: string | null;
   // Available (sellable) inventory for this line's variant, net of what orders have
   // already committed. `<= 0` means cutting this brings the fabric to 0 or negative —
@@ -228,6 +229,13 @@ function toCutListItems(
         productImage:
           lineItem.variant?.image?.url ||
           lineItem.product?.featuredImage?.url ||
+          null,
+        // Small (≤300px) version for the 150px list thumbnail. The originals are ~2048px /
+        // ~0.8 MB each, so a big list downloaded hundreds of MB; the 300px copy is ~35 KB.
+        // The full-size `productImage` is still used for the click-to-enlarge preview.
+        productThumb:
+          lineItem.variant?.image?.thumbUrl ||
+          lineItem.product?.featuredImage?.thumbUrl ||
           null,
         productImageAlt:
           lineItem.variant?.image?.altText ||
@@ -325,6 +333,7 @@ const LINE_ITEM_FIELDS = `#graphql
     productType
     featuredImage {
       url
+      thumbUrl: url(transform: { maxWidth: 300, maxHeight: 300 })
       altText
     }
   }
@@ -334,6 +343,7 @@ const LINE_ITEM_FIELDS = `#graphql
     inventoryQuantity
     image {
       url
+      thumbUrl: url(transform: { maxWidth: 300, maxHeight: 300 })
       altText
     }
     binNumber: metafield(namespace: "custom", key: "bin_number") {
@@ -4156,7 +4166,9 @@ const cellStyle = {
                           }
                         >
                           <img
-                            src={item.productImage}
+                            src={item.productThumb || item.productImage}
+                            loading="lazy"
+                            decoding="async"
                             alt={item.productImageAlt || item.productTitle}
                             style={{
                               width: "150px",

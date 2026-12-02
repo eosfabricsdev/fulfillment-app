@@ -306,7 +306,7 @@ Note: `app._index.tsx`, `app.history.tsx`, `app.diagnose.tsx` use `// @ts-nochec
 > Newest first. One entry per working session. Keep it short: what changed, why, and
 > any thread the next session should pick up.
 
-### 2026-12-02 (BFCM load time — Step 1, NOT pushed)
+### 2026-12-02 (BFCM load time — Step 1, pushed `418e9a9`)
 - **Client: post-BFCM list took ~10 min to load + occasional 401 disconnects; asked for an
   optional "first ~100 cuts" view alongside the full list.** Agreed 3-step plan with user:
   (1) speed up the existing full load (this session), (2) optional Quick list (needs client
@@ -332,7 +332,16 @@ Note: `app._index.tsx`, `app.history.tsx`, `app.diagnose.tsx` use `// @ts-nochec
     requested/actual cost per page, min bucket) + total fetch ms; `[cutlist-load] throttled…`
     warnings. Use these in Vercel logs to measure before/after.
   - Refresh loop, sorting, counts, tags untouched. Build clean. **User confirmed the list
-    renders normally in dev preview; NOT pushed.**
+    renders normally in dev preview. Pushed as `418e9a9`; awaiting prod `[cutlist-load]` logs.**
+- **Prod logs after `418e9a9` (10:00 ET): the SERVER is now fast** — 113 main orders (3 pages)
+  + 35 picked-today (1 page), **total order fetch ~1.5s**, paced 0ms, no throttles, bucket
+  ~1,740/2,000. Requested cost 317/page vs actual 21–78. Yet the client still saw "slow" → the
+  bottleneck is the BROWSER: list thumbnails used the ORIGINAL product images (~2048px, ~0.8 MB
+  each, measured) rendered at 150px, all eager-loaded → hundreds of MB per station load.
+  **Fix (pushed):** GraphQL `thumbUrl: url(transform: {maxWidth: 300,
+  maxHeight: 300})` on variant image + product featuredImage → `productThumb` (~35 KB) for the
+  list `<img>` + `loading="lazy" decoding="async"`; full-size `productImage` still used by the
+  click-to-enlarge preview. Display-only; nothing locked touched.
 - **Dev-environment gotchas hit today (not app code):**
   - Cloudflare quick tunnel came up but never connected (error 1033 on the trycloudflare URL;
     "server IP address could not be found" in the admin). Restart `shopify app dev`.
