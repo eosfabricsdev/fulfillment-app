@@ -306,6 +306,44 @@ Note: `app._index.tsx`, `app.history.tsx`, `app.diagnose.tsx` use `// @ts-nochec
 > Newest first. One entry per working session. Keep it short: what changed, why, and
 > any thread the next session should pick up.
 
+### 2026-12-02 (BFCM load time — Step 1, NOT pushed)
+- **Client: post-BFCM list took ~10 min to load + occasional 401 disconnects; asked for an
+  optional "first ~100 cuts" view alongside the full list.** Agreed 3-step plan with user:
+  (1) speed up the existing full load (this session), (2) optional Quick list (needs client
+  decisions: rush always loaded via separate query to keep rush-to-top; what filter-card counts
+  mean in quick mode; lazy-load picked-today for Ready to Ship/Cut Log/Hold), (3) later:
+  incremental refresh (only orders changed since last load) — rewrites locked auto-refresh/
+  merge, so post-BFCM and separately tested.
+- Diagnosis: loader pages 50 orders at a time, sequentially, main then picked-today; Shopify
+  THROTTLED errors are THROWN by the library (`GraphqlQueryError`, not a silent empty page), and
+  the old 300/600ms retry was too short for the bucket to refill → whole load failed and
+  restarted from page 1 (likely much of the "10 min"). Each station also re-loads the full list
+  back-to-back (30s tick skips only while a load is in flight), all sharing one rate-limit bucket.
+- **Step 1 changes (app._index.tsx loader only; `graphqlWithRetry` touched with user approval):**
+  - `graphqlWithRetry`: THROTTLED/429 now waits per Shopify's `throttleStatus` (deficit ÷
+    restoreRate, 0.5–10s, up to 8 waits, not counted as normal attempts); other errors keep the
+    3-attempt 300/600ms behavior unchanged.
+  - `queryOrders`: proactive pacing after each page from `extensions.cost.throttleStatus`;
+    `lineItems(first: 50)` → `first: 15` (`LINE_ITEMS_PER_ORDER`) to cut requested cost, with
+    `fetchRemainingLineItems` fetching the rest for any order with more lines (data identical);
+    line-item fields shared via `LINE_ITEM_FIELDS`.
+  - main + picked-today queries now run in parallel (`Promise.all`).
+  - Logging: one `[cutlist-load]` line per query (orders, pages, ms, paced ms, overflow orders,
+    requested/actual cost per page, min bucket) + total fetch ms; `[cutlist-load] throttled…`
+    warnings. Use these in Vercel logs to measure before/after.
+  - Refresh loop, sorting, counts, tags untouched. Build clean. **User confirmed the list
+    renders normally in dev preview; NOT pushed.**
+- **Dev-environment gotchas hit today (not app code):**
+  - Cloudflare quick tunnel came up but never connected (error 1033 on the trycloudflare URL;
+    "server IP address could not be found" in the admin). Restart `shopify app dev`.
+  - `--use-localhost` does NOT work for this app: Shopify rejects the `localhost` webhook URIs
+    (`app/scopes_update`, `app/uninstalled`) → "Failed to start dev preview". Use the tunnel.
+  - CLI 3.92.1 failed "Failed to start dev preview" (unstable dev-session API). Upgraded to
+    **3.94.3**. npm global prefix is **`~/.npm-global` (user-owned) — install WITHOUT sudo**;
+    a sudo install left root-owned files → `EACCES … cloudflared.tgz` (fixed with
+    `sudo chown -R $(whoami) ~/.npm-global`). A stale 3.92.1 still sits in `/usr/local/bin`
+    (shadowed on PATH; `hash -r` if the shell remembers it).
+
 ### 2026-11-08
 - **Bin label: the small top line now shows the CUSTOMER NAME instead of the word "ORDER"**
   (client request; touches the locked label output, user-approved). All 5 print call sites in

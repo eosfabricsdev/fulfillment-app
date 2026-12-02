@@ -245,9 +245,38 @@ function toCutListItems(
 }
 
 // Calls admin.graphql with a few retries on TRANSIENT failures (Shopify 503 "Service
-// Unavailable", 500s, throttles, network blips). Without this, one momentary Shopify
-// hiccup white-screens the whole loader with a raw error. Retries are bounded with a
-// short backoff; a genuinely persistent error still throws after the last attempt.
+// Unavailable", 500s, network blips). Without this, one momentary Shopify hiccup
+// white-screens the whole loader with a raw error. Retries are bounded with a short
+// backoff; a genuinely persistent error still throws after the last attempt.
+//
+// THROTTLES are handled separately (2026-12-02, BFCM-volume slowness): when Shopify's
+// rate-limit bucket is empty it rejects the query as THROTTLED (thrown by the library).
+// The old 300/600ms retry was far too short for the bucket to refill, so a throttled page
+// failed the WHOLE load, which then restarted from page 1. Now a throttle waits as long as
+// Shopify's own throttleStatus says the bucket needs (capped), with its own attempt budget,
+// so a big load pauses and resumes instead of failing.
+const MAX_THROTTLE_WAITS = 8;
+const MAX_THROTTLE_WAIT_MS = 10000;
+
+function getThrottleWaitMs(err: any): number | null {
+  const gqlErrors = err?.body?.errors?.graphQLErrors ?? [];
+  const isThrottled =
+    gqlErrors.some((e: any) => e?.extensions?.code === "THROTTLED") ||
+    /throttled/i.test(String(err?.message ?? "")) ||
+    err?.response?.code === 429 ||
+    err?.response?.status === 429;
+  if (!isThrottled) return null;
+
+  const cost = err?.body?.extensions?.cost;
+  const status = cost?.throttleStatus;
+  if (status?.restoreRate && cost?.requestedQueryCost != null) {
+    const deficit = cost.requestedQueryCost - (status.currentlyAvailable ?? 0);
+    const ms = Math.ceil((Math.max(deficit, 0) / status.restoreRate) * 1000) + 250;
+    return Math.min(Math.max(ms, 500), MAX_THROTTLE_WAIT_MS);
+  }
+  return 2000;
+}
+
 async function graphqlWithRetry(
   admin: any,
   query: string,
@@ -255,34 +284,139 @@ async function graphqlWithRetry(
   maxAttempts = 3,
 ) {
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  let attempt = 1;
+  let throttleWaits = 0;
+  while (attempt <= maxAttempts) {
     try {
       return await admin.graphql(query, options);
     } catch (err) {
       lastErr = err;
+      const throttleMs = getThrottleWaitMs(err);
+      if (throttleMs != null && throttleWaits < MAX_THROTTLE_WAITS) {
+        throttleWaits++;
+        console.warn(
+          `[cutlist-load] throttled by Shopify, waiting ${throttleMs}ms (wait ${throttleWaits}/${MAX_THROTTLE_WAITS})`,
+        );
+        await new Promise((r) => setTimeout(r, throttleMs));
+        continue; // a throttle wait doesn't use up a normal retry attempt
+      }
       if (attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 300 * attempt)); // 300ms, 600ms
       }
+      attempt++;
     }
   }
   throw lastErr;
+}
+
+// Line-item fields, shared by the orders page query and the overflow follow-up below.
+const LINE_ITEM_FIELDS = `#graphql
+  id
+  title
+  quantity
+  currentQuantity
+  unfulfilledQuantity
+  fulfillmentStatus
+  sku
+  vendor
+  variantTitle
+  product {
+    id
+    productType
+    featuredImage {
+      url
+      altText
+    }
+  }
+  variant {
+    id
+    barcode
+    inventoryQuantity
+    image {
+      url
+      altText
+    }
+    binNumber: metafield(namespace: "custom", key: "bin_number") {
+      value
+    }
+    colorCode: metafield(namespace: "custom", key: "color_code") {
+      value
+    }
+  }
+`;
+
+// Shopify charges a query's REQUESTED cost up front, and nested connections are priced by
+// their `first` size — so `lineItems(first: 50)` priced every order as if it had 50 lines,
+// even though almost all have a handful. That inflated cost is what drains the rate-limit
+// bucket on big loads. Pages now ask for LINE_ITEMS_PER_ORDER lines; the rare order with
+// more gets the rest via fetchRemainingLineItems, so the data is identical.
+const LINE_ITEMS_PER_ORDER = 15;
+
+// Fetches the rest of an order's line items when it has more than LINE_ITEMS_PER_ORDER.
+async function fetchRemainingLineItems(
+  admin: any,
+  orderId: string,
+  after: string,
+) {
+  const extra: any[] = [];
+  let cursor: string | null = after;
+  for (let page = 0; page < 20 && cursor; page++) {
+    const response = await graphqlWithRetry(
+      admin,
+      `#graphql
+    query GetOrderLineItems($id: ID!, $after: String) {
+      order(id: $id) {
+        lineItems(first: 50, after: $after) {
+          edges {
+            node {
+              ${LINE_ITEM_FIELDS}
+            }
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    }`,
+      { variables: { id: orderId, after: cursor } },
+    );
+    const json = await response.json();
+    const conn = json.data?.order?.lineItems;
+    if (!conn) break;
+    extra.push(...(conn.edges ?? []));
+    cursor = conn.pageInfo?.hasNextPage ? conn.pageInfo.endCursor : null;
+  }
+  return extra;
 }
 
 // Fetches ALL orders matching `query` via cursor pagination. Each page is a small,
 // fixed-cost GraphQL request, so the loader never trips Shopify's single-query cost
 // ceiling (1000 points) no matter how many orders match — and it no longer silently
 // caps at 250. Pages are stitched into one edges[] array, so callers are unchanged.
-async function queryOrders(admin: any, query: string) {
+//
+// Pacing (2026-12-02): after each page we read Shopify's throttleStatus and, if the
+// bucket can't afford another page, wait just long enough for it to refill — so big
+// loads slow down a little instead of hitting THROTTLED errors. Logs one
+// `[cutlist-load]` line per query (pages, orders, time, cost) for diagnosing load time.
+async function queryOrders(admin: any, query: string, label = "orders") {
   const PAGE_SIZE = 50;
   const MAX_PAGES = 60; // safety stop (~3000 orders) so a bad cursor can't loop forever
   const allEdges: any[] = [];
   let after: string | null = null;
+  const startedAt = Date.now();
+  let pages = 0;
+  let pacedMs = 0;
+  let overflowOrders = 0;
+  let lastRequestedCost: number | null = null;
+  let lastActualCost: number | null = null;
+  let minAvailable: number | null = null;
 
   for (let page = 0; page < MAX_PAGES; page++) {
     const response = await graphqlWithRetry(
       admin,
       `#graphql
-    query GetOrders($first: Int!, $query: String!, $after: String) {
+    query GetOrders($first: Int!, $query: String!, $after: String, $lineItemsFirst: Int!) {
       orders(first: $first, query: $query, after: $after) {
         edges {
           node {
@@ -304,42 +438,15 @@ async function queryOrders(admin: any, query: string) {
                 }
               }
             }
-            lineItems(first: 50) {
+            lineItems(first: $lineItemsFirst) {
               edges {
                 node {
-                  id
-                  title
-                  quantity
-                  currentQuantity
-                  unfulfilledQuantity
-                  fulfillmentStatus
-                  sku
-                  vendor
-                  variantTitle
-                  product {
-                    id
-                    productType
-                    featuredImage {
-                      url
-                      altText
-                    }
-                  }
-                  variant {
-                    id
-                    barcode
-                    inventoryQuantity
-                    image {
-                      url
-                      altText
-                    }
-                    binNumber: metafield(namespace: "custom", key: "bin_number") {
-                      value
-                    }
-                    colorCode: metafield(namespace: "custom", key: "color_code") {
-                      value
-                    }
-                  }
+                  ${LINE_ITEM_FIELDS}
                 }
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
               }
             }
           }
@@ -355,35 +462,92 @@ async function queryOrders(admin: any, query: string) {
           first: PAGE_SIZE,
           query,
           after,
+          lineItemsFirst: LINE_ITEMS_PER_ORDER,
         },
       },
     );
 
     const json = await response.json();
+    pages++;
     const orders = json.data?.orders;
-    if (!orders) break;
+    if (!orders) {
+      console.warn(`[cutlist-load] ${label}: page ${pages} returned no orders data — stopping`);
+      break;
+    }
 
-    allEdges.push(...(orders.edges ?? []));
+    const edges = orders.edges ?? [];
+    // Rare: an order with more lines than LINE_ITEMS_PER_ORDER — fetch the rest so the
+    // order is complete before it reaches the cut list.
+    for (const edge of edges) {
+      const li = edge?.node?.lineItems;
+      if (li?.pageInfo?.hasNextPage && li.pageInfo.endCursor) {
+        overflowOrders++;
+        const extra = await fetchRemainingLineItems(
+          admin,
+          edge.node.id,
+          li.pageInfo.endCursor,
+        );
+        li.edges = [...(li.edges ?? []), ...extra];
+      }
+    }
+    allEdges.push(...edges);
+
+    const cost = json.extensions?.cost;
+    if (cost) {
+      lastRequestedCost = cost.requestedQueryCost ?? lastRequestedCost;
+      lastActualCost = cost.actualQueryCost ?? lastActualCost;
+    }
 
     if (!orders.pageInfo?.hasNextPage) break;
     after = orders.pageInfo.endCursor;
+
+    // Pace: if the bucket can't cover another page of this size, wait for it to refill.
+    const status = cost?.throttleStatus;
+    if (status?.restoreRate && cost?.requestedQueryCost != null) {
+      const available = status.currentlyAvailable ?? 0;
+      minAvailable = minAvailable == null ? available : Math.min(minAvailable, available);
+      const deficit = cost.requestedQueryCost - available;
+      if (deficit > 0) {
+        const waitMs = Math.min(
+          Math.ceil((deficit / status.restoreRate) * 1000) + 100,
+          MAX_THROTTLE_WAIT_MS,
+        );
+        pacedMs += waitMs;
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
   }
+
+  console.log(
+    `[cutlist-load] ${label}: ${allEdges.length} orders, ${pages} pages, ${Date.now() - startedAt}ms ` +
+      `(paced ${pacedMs}ms, overflow orders ${overflowOrders}, cost/page requested ${lastRequestedCost} ` +
+      `actual ${lastActualCost}, min bucket available ${minAvailable})`,
+  );
 
   return { edges: allEdges };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { admin, session, sessionToken } = await authenticate.admin(request);
+  const loadStartedAt = Date.now();
 
-  const mainOrdersResult = await queryOrders(
-    admin,
-    `(fulfillment_status:unfulfilled OR fulfillment_status:on_hold OR fulfillment_status:partial) -status:cancelled -tag:picked -tag:'picked by EasyScan'`,
-  );
+  // The two order queries are independent, so run them at the same time instead of
+  // one after the other (both share Shopify's rate-limit bucket; pacing above keeps
+  // them from over-drawing it).
+  const [mainOrdersResult, pickedTodayResult] = await Promise.all([
+    queryOrders(
+      admin,
+      `(fulfillment_status:unfulfilled OR fulfillment_status:on_hold OR fulfillment_status:partial) -status:cancelled -tag:picked -tag:'picked by EasyScan'`,
+      "main",
+    ),
+    queryOrders(
+      admin,
+      `(tag:picked OR tag:'partially picked') -fulfillment_status:fulfilled`,
+      "pickedToday",
+    ),
+  ]);
+  console.log(`[cutlist-load] total order fetch ${Date.now() - loadStartedAt}ms`);
 
-  const pickedTodayResult = await queryOrders(
-    admin,
-    `(tag:picked OR tag:'partially picked') -fulfillment_status:fulfilled`,
-  );
 
   const rawOrders: RawOrder[] = mainOrdersResult.edges.map((e: any) => e.node);
   const pickedOrders: RawOrder[] = pickedTodayResult.edges.map(
